@@ -1,142 +1,109 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import chalk from "chalk";
-import Table from "cli-table3";
 
-const baseUrl = `http://127.0.0.1:${process.env.PORT || 4321}`;
-const exportCount = Number(process.argv[2] ?? 3);
-const idleCheckCount = 10;
-const busyCheckCount = 20;
-const checkIntervalMs = 30;
+const BASE_URL = `http://127.0.0.1:${process.env.PORT || 4321}`;
+const EXPORT_COUNT = Number(process.argv[2] ?? 3);
+const MODE = process.argv[3] ?? "direct";
+const IDLE_CHECKS = 10;
+const BUSY_CHECKS = 100;
+const CHECK_INTERVAL_MS = 10;
+const TARGET_MS = 5;
+const ms = (n) => `${n.toFixed(1)} ms`;
 
-async function measureHealthRequest() {
-  const startedAt = performance.now();
-  const response = await fetch(`${baseUrl}/health`);
-  const body = await response.json();
+function stats(times) {
+  const sorted = [...times].sort((a, b) => a - b);
+  return { p95: sorted[Math.ceil(sorted.length * 0.95) - 1], max: sorted.at(-1) };
+}
 
-  if (!response.ok || !body.ok) {
-    throw new Error("Health request failed");
+async function healthCheck() {
+  const start = performance.now();
+  const res = await fetch(`${BASE_URL}/health`);
+  const body = await res.json();
+  if (!res.ok || !body.ok) throw new Error("Health check failed");
+  return performance.now() - start;
+}
+
+async function waitForReport(id) {
+  const url = `${BASE_URL}/jobs/${id}`;
+  const start = await fetch(url, { method: "POST" });
+  if (!start.ok) throw new Error(`Job submission failed: HTTP ${start.status}`);
+  const accepted = await start.json();
+  if (accepted.id !== id) throw new Error("Wrong job reference");
+
+  // Each run has a deadline so a broken job cannot hang the probe forever.
+  const deadline = performance.now() + 60_000;
+  while (performance.now() < deadline) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Job status failed: HTTP ${res.status}`);
+    const job = await res.json();
+    if (job.status === "completed") return `${url}/download`;
+    if (job.status === "failed") throw new Error(`Job ${id} failed`);
+    await sleep(50);
   }
-
-  return performance.now() - startedAt;
+  throw new Error(`Job ${id} timed out`);
 }
 
 async function downloadReport() {
-  const startedAt = performance.now();
-  const response = await fetch(`${baseUrl}/reports/export`);
-
-  if (!response.ok) {
-    throw new Error(`Report download failed: HTTP ${response.status}`);
-  }
-
-  // Node's fetch automatically decompresses the gzip response.
-  const content = Buffer.from(await response.arrayBuffer());
-  const durationMs = performance.now() - startedAt;
-  const checksum = createHash("sha256").update(content).digest("hex");
-
-  if (checksum !== response.headers.get("x-report-sha256")) {
-    throw new Error("Report contents do not match the server checksum");
-  }
-
-  return { durationMs, checksum };
+  const start = performance.now();
+  const url = MODE === "jobs"
+    ? await waitForReport(randomUUID())
+    : `${BASE_URL}/reports/export`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Export failed: HTTP ${res.status}`);
+  const content = Buffer.from(await res.arrayBuffer());
+  const duration = performance.now() - start;
+  const hash = createHash("sha256").update(content).digest("hex");
+  if (hash !== res.headers.get("x-report-sha256")) throw new Error("Checksum mismatch");
+  return { duration, hash };
 }
 
-function summarize(times) {
-  const sorted = [...times].sort((a, b) => a - b);
-  // The 95th percentile is the value at the 95% position in sorted results.
-  const index = Math.ceil(sorted.length * 0.95) - 1;
-
-  return {
-    p95: sorted[index],
-    max: sorted.at(-1),
-  };
-}
-
-function milliseconds(value) {
-  return `${value.toFixed(1)} ms`;
-}
-
-async function measureIdle() {
-  const times = [];
-  for (let i = 0; i < idleCheckCount; i++) {
-    times.push(await measureHealthRequest());
+async function runBusyChecks(isBusy) {
+  const pending = [];
+  let overlapping = 0;
+  for (let i = 0; i < BUSY_CHECKS; i++) {
+    await sleep(CHECK_INTERVAL_MS);
+    if (isBusy()) overlapping++;
+    const req = healthCheck();
+    req.catch(() => {});
+    pending.push(req);
   }
-  return times;
-}
-
-async function measureDuringExports() {
-  const requests = [];
-  // Start checks 30 ms apart; do not wait for the previous request to finish.
-  for (let i = 0; i < busyCheckCount; i++) {
-    await sleep(checkIntervalMs);
-    const request = measureHealthRequest();
-    // Attach a rejection handler immediately, then still report errors below.
-    request.catch(() => {});
-    requests.push(request);
-  }
-  return Promise.all(requests);
+  return { times: await Promise.all(pending), overlapping };
 }
 
 async function main() {
-  if (!Number.isSafeInteger(exportCount) || exportCount < 1) {
-    throw new Error("Provide a positive number of report requests, e.g. node probe.mjs 3");
+  if (!Number.isSafeInteger(EXPORT_COUNT) || EXPORT_COUNT < 1 || !["direct", "jobs"].includes(MODE)) {
+    throw new Error("Usage: node probe.mjs 50 [direct|jobs]");
   }
+  await healthCheck();
+  const idleTimes = [];
+  for (let i = 0; i < IDLE_CHECKS; i++) idleTimes.push(await healthCheck());
 
-  console.log(chalk.bold.cyan("\n  REPORT PROCESSING · PERFORMANCE CHECK"));
-  console.log(chalk.dim(`  Server: ${baseUrl} | Concurrent exports: ${exportCount}\n`));
-
-  console.log(chalk.bold("1. Measure normal server response time"));
-  console.log(`   Sending ${idleCheckCount} lightweight GET /health requests without report traffic.\n`);
-  await measureHealthRequest(); // Warm up the connection before recording timings.
-  const idle = await measureIdle();
-
-  console.log(chalk.bold("2. Export reports while other requests are arriving"));
-  console.log(`   Starting ${exportCount} GET /reports/export requests together.`);
-  console.log(`   Starting ${busyCheckCount} health checks, ${checkIntervalMs} ms apart, to see whether the server stays responsive.\n`);
-
+  let active = EXPORT_COUNT;
   const [reports, busy] = await Promise.all([
-    Promise.all(Array.from({ length: exportCount }, downloadReport)),
-    measureDuringExports(),
+    Promise.all(Array.from({ length: EXPORT_COUNT }, () => downloadReport().finally(() => active--))),
+    runBusyChecks(() => active > 0),
   ]);
+  const idleStats = stats(idleTimes);
+  const busyStats = stats(busy.times);
+  const reportTimes = reports.map((report) => report.duration);
+  const underTarget = busy.times.filter((time) => time < TARGET_MS).length;
+  const sameData = reports.every((report) => report.hash === reports[0].hash);
+  if (!sameData) throw new Error("Reports contain different data");
 
-  const idleStats = summarize(idle);
-  const busyStats = summarize(busy);
-  const healthTable = new Table({
-    head: ["Server health checks", "Requests", "p95", "Slowest"],
-    style: { head: ["cyan"], border: ["gray"] },
-  });
-  healthTable.push(
-    ["No report exports", idle.length, milliseconds(idleStats.p95), milliseconds(idleStats.max)],
-    ["During report exports", busy.length, milliseconds(busyStats.p95), milliseconds(busyStats.max)]
-  );
-
-  console.log(chalk.bold("3. How responsive was the server?"));
-  console.log(healthTable.toString());
-  console.log("   p95: about 95% of the measured requests finished within this time.");
-  console.log("   Slowest: the longest wait for a single health response.");
-  console.log(chalk.dim("   Checks are scheduled during the first 600 ms of the export run; some may finish much later.\n"));
-
-  const exportTable = new Table({
-    head: ["Report request", "Download time", "Data check"],
-    style: { head: ["cyan"], border: ["gray"] },
-  });
-  reports.forEach((report, index) => {
-    exportTable.push([
-      index + 1,
-      milliseconds(report.durationMs),
-      chalk.green("Passed"),
-    ]);
-  });
-
-  console.log(chalk.bold("4. Did all reports arrive correctly?"));
-  console.log(exportTable.toString());
-  console.log(chalk.green(`   ${reports.length}/${exportCount} reports matched the server checksum.`));
-  console.log(chalk.dim("   A checksum is a fingerprint of the original report contents."));
-  console.log(chalk.dim("   Download time includes receiving and decompressing the response.\n"));
+  console.log(chalk.bold.cyan(`\nPerformance Check (${EXPORT_COUNT} concurrent ${MODE} exports)`));
+  console.log(`  Health (idle)  : p95 ${ms(idleStats.p95)} | max ${ms(idleStats.max)}`);
+  console.log(`  Health (busy)  : p95 ${ms(busyStats.p95)} | max ${ms(busyStats.max)}`);
+  console.log(`  Under 5 ms     : ${underTarget}/${BUSY_CHECKS} health checks`);
+  console.log(`  Overlap        : ${busy.overlapping}/${BUSY_CHECKS} started before all exports finished`);
+  const pass = underTarget >= 95 && busy.overlapping === BUSY_CHECKS;
+  console.log(`  Target         : ${pass ? chalk.green("Met") : chalk.yellow("Not demonstrated")}`);
+  console.log(`  Exports (${reports.length}/${EXPORT_COUNT}) : ${ms(Math.min(...reportTimes))} – ${ms(Math.max(...reportTimes))} ${chalk.green("✓ checksums ok")}`);
+  console.log(`  Report SHA-256 : ${reports[0].hash}\n`);
 }
 
-main().catch((error) => {
-  console.error(chalk.red(`\nCheck failed: ${error.message}`));
+main().catch((err) => {
+  console.error(chalk.red(`\nFailed: ${err.message}`));
   process.exitCode = 1;
 });
