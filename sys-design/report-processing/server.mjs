@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { gzipSync } from "node:zlib";
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import { performance } from "node:perf_hooks";
 
 const port = Number(process.env.PORT || 4321);
@@ -35,7 +36,54 @@ const report = makeReport();
 // A fingerprint of the original report lets the client verify the downloaded data.
 const checksum = createHash("sha256").update(report).digest("hex");
 
+const compress = promisify(gzip);
+const jobs = new Map();
+
+function sendJson(response, status, data) {
+  response.writeHead(status, { "content-type": "application/json" });
+  response.end(JSON.stringify(data));
+}
+
+function sendReport(response, compressed) {
+  response.writeHead(200, {
+    "content-type": "application/json",
+    "content-encoding": "gzip",
+    "x-report-sha256": checksum,
+  });
+  response.end(compressed);
+}
+
+async function runJob(id, job) {
+  console.log(`Started job ${id}`);
+  try {
+    job.result = await compress(report);
+    job.status = "completed";
+  } catch (error) {
+    job.status = "failed";
+    console.error(`Job ${id} failed`, error);
+  }
+}
+
+function handleJob(request, response, id, download) {
+  let job = jobs.get(id);
+  if (request.method === "POST" && !download) {
+    if (!job) {
+      job = { status: "running" };
+      jobs.set(id, job);
+      void runJob(id, job);
+    }
+    return sendJson(response, job.status === "running" ? 202 : 200, { id, status: job.status });
+  }
+  if (request.method !== "GET") return sendJson(response, 405, { error: "Method not allowed" });
+  if (!job) return sendJson(response, 404, { error: "Job not found" });
+  if (!download) return sendJson(response, 200, { id, status: job.status });
+  if (job.status !== "completed") return sendJson(response, 409, { id, status: job.status });
+  return sendReport(response, job.result);
+}
+
 const server = createServer(async (request, response) => {
+  const match = /^\/jobs\/([a-zA-Z0-9_-]{1,80})(\/download)?$/.exec(request.url);
+  if (match) return handleJob(request, response, match[1], Boolean(match[2]));
   if (request.method !== "GET") {
     response.writeHead(405).end();
     return;
@@ -49,16 +97,14 @@ const server = createServer(async (request, response) => {
 
   if (request.url === "/reports/export") {
     const started = performance.now();
-    // Compress on every request, using the synchronous version of gzip.
-    const compressed = gzipSync(report);
-
-    response.writeHead(200, {
-      "content-type": "application/json",
-      "content-encoding": "gzip",
-      "x-report-sha256": checksum,
-    });
-    response.end(compressed);
-    console.log(`Export compressed in ${Math.round(performance.now() - started)} ms`);
+    try {
+      const compressed = await compress(report);
+      sendReport(response, compressed);
+      console.log(`Export compressed in ${Math.round(performance.now() - started)} ms`);
+    } catch (error) {
+      console.error(error);
+      sendJson(response, 500, { error: "Report export failed" });
+    }
     return;
   }
 
